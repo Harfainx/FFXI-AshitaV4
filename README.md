@@ -21,9 +21,9 @@ ChatLog, ItemLog and DamageLog are floating windows that share the same look and
 
 ## ChatLog
 
-| Created by | [Harfainx](https://github.com/Harfainx) |
-| :--------- | :-------------------------------------- |
 | Version    | 2.5.0                                   |
+| :--------- | :-------------------------------------- |
+
 
 A floating chat window for the channels that matter, with a customizable status bar.
 
@@ -55,9 +55,8 @@ A floating chat window for the channels that matter, with a customizable status 
 
 ## ItemLog
 
-| Created by | [Harfainx](https://github.com/Harfainx) |
-| :--------- | :-------------------------------------- |
 | Version    | 1.4.0                                   |
+| :--------- | :-------------------------------------- |
 
 A floating item window that watches your inventory, gil, treasure pool, and recent drops.
 
@@ -83,9 +82,8 @@ A floating item window that watches your inventory, gil, treasure pool, and rece
 
 ## DamageLog
 
-| Created by | [Harfainx](https://github.com/Harfainx) |
-| :--------- | :-------------------------------------- |
 | Version    | 1.3.0                                   |
+| :--------- | :-------------------------------------- |
 
 A floating damage window that tracks your damage, or your whole party's.
 
