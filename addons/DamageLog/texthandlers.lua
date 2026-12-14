@@ -1,110 +1,107 @@
-local dataModule = require('data');
-local config = require('config');
+--[[
+* DamageLog - Incoming packet handling
+]]--
+
+local data = require('data');
 
 local M = {};
 
+-- Damage message whitelist (engagement only)
+local damageMessages = {
+    [1]   = true, -- Melee hit
+    [67]  = true, -- Melee crit
+    [185] = true, -- WS hit
+    [186] = true, -- WS hit
+    [187] = true, -- WS hit
+    [2]   = true, -- Spell damage
+    [252] = true, -- Spell damage
+    [264] = true, -- Spell damage
+    [225] = true, -- Pet WS
+    [226] = true, -- Pet WS
+    [302] = true, -- Additional effect
+};
+
+-- Returns true if serverId belongs to a party member in slots first..last (0 = the player)
+local function IsPartyMember(party, serverId, first, last)
+    for i = first, last do
+        if party:GetMemberServerId(i) == serverId then
+            return true;
+        end
+    end
+    return false;
+end
+
+-- Parses the action packet (0x28) and records damage for tracked actors
 function M.HandleIncomingPacket(e, settings)
-    if e.id == 0x28 then
-        local data = e.data;
-        local bitOffset = 40; -- Skip header (5 bytes)
-        
-        local actorId = dataModule.UnpackBits(data, bitOffset, 32); bitOffset = bitOffset + 32;
-        local targetCount = dataModule.UnpackBits(data, bitOffset, 6); bitOffset = bitOffset + 6;
-        
-        -- Check if we should track this actor
-        local partyMgr = AshitaCore:GetMemoryManager():GetParty();
-        if not partyMgr then return end;
+    if e.id ~= 0x28 then return; end
 
-        local isSelf = (actorId == partyMgr:GetMemberServerId(0));
-        local isParty = false;
-        for i = 1, 5 do
-            if actorId == partyMgr:GetMemberServerId(i) then
-                isParty = true;
-                break;
-            end
-        end
+    local packet = e.data;
+    if not packet or #packet < 10 then return; end
+    local maxBits = #packet * 8;
+    local Read = data.UnpackBits;
+    local offset = 40; -- Skip the packet header (5 bytes)
 
-        local s = config.GetSettings();
-        if not s then return end;
-        local trackParty = s.parser.showPartyDamage;
-        if not isSelf and not (trackParty and isParty) then return end;
+    local actorId = Read(packet, offset, 32); offset = offset + 32;
+    local targetCount = Read(packet, offset, 6); offset = offset + 6;
 
-        local res_sum = dataModule.UnpackBits(data, bitOffset, 4); bitOffset = bitOffset + 4;
-        local category = dataModule.UnpackBits(data, bitOffset, 4); bitOffset = bitOffset + 4;
-        local actionId = dataModule.UnpackBits(data, bitOffset, 32); bitOffset = bitOffset + 32;
-        local info = dataModule.UnpackBits(data, bitOffset, 32); bitOffset = bitOffset + 32;
-        
-        -- Track Melee Rounds
-        if category == 1 or category == 11 then
-            dataModule.AddMeleeRound(actorId);
-        end
+    -- Only track the player, plus party members when enabled
+    local party = AshitaCore:GetMemoryManager():GetParty();
+    if not party then return; end
+    local isSelf = (actorId == party:GetMemberServerId(0));
+    local isTrackedParty = settings.parser.showPartyDamage and IsPartyMember(party, actorId, 1, 5);
+    if not isSelf and not isTrackedParty then return; end
 
-        -- Damage Message Whitelist (Strictly engagement only)
-        local damageMessages = { 
-            [1]=true,   -- Melee Hit
-            [67]=true,  -- Melee Crit
-            [185]=true, -- WS Hit
-            [186]=true, -- WS Hit
-            [187]=true, -- WS Hit
-            [2]=true,   -- Spell Damage
-            [252]=true, -- Spell Damage
-            [264]=true, -- Spell Damage
-            [225]=true, -- Pet WS
-            [226]=true, -- Pet WS
-            [302]=true, -- Additional Effect
-        };
+    offset = offset + 4;                                        -- Result summary (unused)
+    local category = Read(packet, offset, 4); offset = offset + 4;
+    local actionId = Read(packet, offset, 32); offset = offset + 32;
+    offset = offset + 32;                                       -- Action info (unused)
 
-        for t = 1, targetCount do
-            local targetId = dataModule.UnpackBits(data, bitOffset, 32); bitOffset = bitOffset + 32;
-            local resultCount = dataModule.UnpackBits(data, bitOffset, 4); bitOffset = bitOffset + 4;
-            
-            -- Only track damage to units NOT in our party (monsters)
-            local isTargetInParty = false;
-            for i = 0, 5 do
-                if partyMgr:GetMemberServerId(i) == targetId then
-                    isTargetInParty = true;
-                    break;
+    local isMelee = (category == 1 or category == 11);
+    local isPhysical = isMelee or category == 2 or category == 3 or category == 12;
+    if isMelee then
+        data.AddMeleeRound(actorId);
+    end
+
+    for _ = 1, targetCount do
+        if (offset + 36) > maxBits then break; end
+        local targetId = Read(packet, offset, 32); offset = offset + 32;
+        local resultCount = Read(packet, offset, 4); offset = offset + 4;
+
+        -- Only count damage dealt to non-party targets (monsters)
+        local targetIsParty = IsPartyMember(party, targetId, 0, 5);
+
+        for _ = 1, resultCount do
+            if (offset + 85) > maxBits then break; end
+            local resolution = Read(packet, offset, 3); offset = offset + 3;
+            offset = offset + 2 + 12 + 5 + 5;                       -- Kind, animation, info, scale (unused)
+            local param = Read(packet, offset, 17); offset = offset + 17;
+            local message = Read(packet, offset, 10); offset = offset + 10;
+            offset = offset + 31;                                   -- Flags (unused)
+
+            if not targetIsParty then
+                local isMiss = (resolution == 1 or resolution == 2 or resolution == 3);
+                if damageMessages[message] then
+                    data.AddDamage(actorId, category, actionId, param, (message == 67), false);
+                elseif isMiss and isPhysical then
+                    data.AddDamage(actorId, category, actionId, 0, false, true);
                 end
             end
 
-            for r = 1, resultCount do
-                local resolution = dataModule.UnpackBits(data, bitOffset, 3); bitOffset = bitOffset + 3;
-                local kind = dataModule.UnpackBits(data, bitOffset, 2); bitOffset = bitOffset + 2;
-                local animation = dataModule.UnpackBits(data, bitOffset, 12); bitOffset = bitOffset + 12;
-                local res_info = dataModule.UnpackBits(data, bitOffset, 5); bitOffset = bitOffset + 5;
-                local res_scale = dataModule.UnpackBits(data, bitOffset, 5); bitOffset = bitOffset + 5;
-                local param = dataModule.UnpackBits(data, bitOffset, 17); bitOffset = bitOffset + 17;
-                local message = dataModule.UnpackBits(data, bitOffset, 10); bitOffset = bitOffset + 10;
-                local unknown = dataModule.UnpackBits(data, bitOffset, 31); bitOffset = bitOffset + 31;
-                
-                if not isTargetInParty then
-                    local isMiss = (resolution == 1 or resolution == 2 or resolution == 3);
-                    local isPhysical = (category == 1 or category == 2 or category == 3 or category == 11 or category == 12);
+            -- Additional effect
+            local hasAdditional = Read(packet, offset, 1); offset = offset + 1;
+            if hasAdditional == 1 then
+                offset = offset + 6 + 4;                            -- Kind, info (unused)
+                local addValue = Read(packet, offset, 17); offset = offset + 17;
+                local addMessage = Read(packet, offset, 10); offset = offset + 10;
+                if not targetIsParty and damageMessages[addMessage] then
+                    data.AddDamage(actorId, category, actionId, addValue, false, false);
+                end
+            end
 
-                    if damageMessages[message] then
-                        dataModule.AddDamage(actorId, category, actionId, param, (message == 67), false);
-                    elseif isMiss and isPhysical then
-                        dataModule.AddDamage(actorId, category, actionId, 0, false, true);
-                    end
-                end
-                
-                -- Additional Effect
-                local hasAdditional = dataModule.UnpackBits(data, bitOffset, 1); bitOffset = bitOffset + 1;
-                if hasAdditional == 1 then
-                    local pKind = dataModule.UnpackBits(data, bitOffset, 6); bitOffset = bitOffset + 6;
-                    local pInfo = dataModule.UnpackBits(data, bitOffset, 4); bitOffset = bitOffset + 4;
-                    local pVal = dataModule.UnpackBits(data, bitOffset, 17); bitOffset = bitOffset + 17;
-                    local pMsg = dataModule.UnpackBits(data, bitOffset, 10); bitOffset = bitOffset + 10;
-                    if not isTargetInParty and damageMessages[pMsg] then
-                        dataModule.AddDamage(actorId, category, actionId, pVal, false, false);
-                    end
-                end
-                
-                -- Reaction/Spikes
-                local hasSpikes = dataModule.UnpackBits(data, bitOffset, 1); bitOffset = bitOffset + 1;
-                if hasSpikes == 1 then
-                    bitOffset = bitOffset + 34; -- Skip spikes data (6+4+14+10 bits)
-                end
+            -- Reaction/spikes (6 + 4 + 14 + 10 bits, unused)
+            local hasSpikes = Read(packet, offset, 1); offset = offset + 1;
+            if hasSpikes == 1 then
+                offset = offset + 34;
             end
         end
     end

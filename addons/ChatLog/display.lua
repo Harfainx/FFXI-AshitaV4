@@ -1,295 +1,439 @@
-local imgui = require('imgui');
-local data = require('data');
+--[[
+* ChatLog - Main window
+]]--
+
+local config = require('config');
+local data   = require('data');
+local logui  = require('logui');
 
 local M = {};
 
-function M.Initialize(settings)
-    -- Initialization logic if needed
+-- Shared channel definitions used by the right-click menu, filter dropdown, and settings window
+M.CHANNELS = {
+    { label = 'Say',              modes = { 9, 1 } },
+    { label = 'Party',            modes = { 13, 5 } },
+    { label = 'Linkshell',        modes = { 14, 6 } },
+    { label = 'Linkshell 2',      modes = { 214, 213 } },
+    { label = 'Unity',            modes = { 211, 212 } },
+    { label = 'Tell',             modes = { 12, 4 } },
+    { label = 'Shout',            modes = { 10 } },
+    { label = 'Yell',             modes = { 11, 3 } },
+    { label = 'Emotes',           modes = { 15, 7 } },
+    { label = 'System',           modes = { 123 } },
+    { label = 'Secondary System', modes = { 121 } }
+};
+
+local win = nil;
+local filterMenu = nil;
+local activeFilter = nil; -- nil = All, or a M.CHANNELS entry { label, modes }
+local activeFilterModeSet = nil; -- { [mode] = true } for fast O(1) message filtering
+
+local wrappedCache = {
+    version = -1,
+    fontKey = '',
+    wrapWidth = -1,
+    filterLabel = '',
+    lines = {}
+};
+
+local function SetActiveFilter(channel)
+    activeFilter = channel;
+    if channel then
+        activeFilterModeSet = {};
+        for _, m in ipairs(channel.modes) do
+            activeFilterModeSet[m] = true;
+        end
+    else
+        activeFilterModeSet = nil;
+    end
+    wrappedCache.version = -1;
+    if win then
+        win:ResetScroll();
+    end
 end
 
-function M.DrawWindow(settings, messages)
+function M.Initialize(settings)
+    data.UpdateStatus(settings);
+    if filterMenu then
+        filterMenu:Destroy();
+        filterMenu = nil;
+    end
+    if win then
+        win:Destroy();
+        win = nil;
+    end
+    win = logui.CreateWindow('ChatLog', 'ChatLog', {
+        minWidth = 200,
+        minHeight = 100,
+        maxWidth = 1200,
+        maxHeight = 1000,
+        defaultScrollBottom = true
+    });
+    filterMenu = logui.CreateContextMenu('ChatLog_filter');
+    wrappedCache.version = -1;
+end
+
+function M.Cleanup()
+    require('settings_ui').Cleanup();
+    if filterMenu then
+        filterMenu:Destroy();
+        filterMenu = nil;
+    end
+    if win then
+        win:Destroy();
+        win = nil;
+    end
+    activeFilter = nil;
+    activeFilterModeSet = nil;
+    wrappedCache.version = -1;
+    wrappedCache.lines = {};
+end
+
+function M.ResetLayout()
+    wrappedCache.version = -1;
+end
+
+function M.HandleMouse(e, settings)
+    if require('settings_ui').HandleMouse(e) then
+        return;
+    end
+    if filterMenu and filterMenu:HandleMouse(e) then
+        return;
+    end
+    if win then
+        win:HandleMouse(e, settings, config.RequestSave);
+        if win.contextMenu:IsOpen() and filterMenu and filterMenu:IsOpen() then
+            filterMenu:Close();
+        end
+    end
+end
+
+function M.HandleKey(e)
+    if require('settings_ui').HandleKey(e) then
+        return;
+    end
+    if filterMenu and filterMenu:HandleKey(e) then
+        return;
+    end
+    if win then
+        win:HandleKey(e);
+    end
+end
+
+local function GetInventoryColor(winSettings, count, max)
+    if not winSettings.showInvThresholds or max <= 0 then
+        return winSettings.systemTextColor;
+    end
+    local pct = (count / max) * 100;
+    if pct >= winSettings.invRedThreshold then return { 1.0, 0.1, 0.1, 1.0 }; end
+    if pct >= winSettings.invYellowThreshold then return { 1.0, 1.0, 0.1, 1.0 }; end
+    return { 0.1, 1.0, 0.1, 1.0 };
+end
+
+local function DrawStatusRow(rowItems, startX, y, maxX, sysColor, style)
+    if #rowItems == 0 then return false; end
+    local curX = startX;
+    for i, item in ipairs(rowItems) do
+        if curX >= maxX - 8 then break; end
+        if i > 1 then
+            local sepW = logui.MeasureText(' | ', style.family, style.size, style.bold, style.italic);
+            if curX + sepW >= maxX - 8 then break; end
+            curX = curX + win:AddSegment(curX, y, ' | ', sysColor);
+        end
+        if item.label and #item.label > 0 then
+            local avail = maxX - curX;
+            if avail <= 8 then break; end
+            local lbl = logui.TruncateText(item.label, avail, style.family, style.size, style.bold, style.italic);
+            if #lbl > 0 then
+                curX = curX + win:AddSegment(curX, y, lbl, item.labelColor or sysColor);
+            end
+        end
+        if curX < maxX - 8 then
+            local avail = maxX - curX;
+            local txt = logui.TruncateText(item.text or '', avail, style.family, style.size, style.bold, style.italic);
+            if #txt > 0 then
+                curX = curX + win:AddSegment(curX, y, txt, item.color or sysColor);
+            end
+        end
+    end
+    return true;
+end
+
+local function BuildContextMenuSpec(settings)
+    local ws = settings.window;
+    local enabled = settings.chat.enabledModes;
+    local refresh = function() data.UpdateStatus(settings); end;
+
+    local channelItems = {};
+    for _, ch in ipairs(M.CHANNELS) do
+        table.insert(channelItems, {
+            type = 'checkbox',
+            label = ch.label,
+            checked = enabled[ch.modes[1]] == true,
+            onToggle = function(v)
+                for _, m in ipairs(ch.modes) do enabled[m] = v; end
+                config.RequestSave();
+            end
+        });
+    end
+
+    local function dispItem(label, tbl, key, cb)
+        return {
+            type = 'checkbox',
+            label = label,
+            checked = tbl[key] == true,
+            onToggle = function(v)
+                tbl[key] = v;
+                if cb then cb(v); end
+                config.RequestSave();
+            end
+        };
+    end
+
+    local displayItems = {
+        dispItem('Title Bar', ws, 'showTitleBar'),
+        dispItem('Chat Filter', ws, 'showFilter', function(v)
+            if not v then
+                if filterMenu and filterMenu:IsOpen() then filterMenu:Close(); end
+                SetActiveFilter(nil);
+            end
+        end),
+        dispItem('Position', ws, 'showPosition', refresh),
+        dispItem('Inventory', ws, 'showInventory', refresh),
+        dispItem('EXP', ws, 'showEXP', refresh),
+        dispItem('Job Points', ws, 'showJP', refresh),
+        dispItem('Merit Points', ws, 'showMerits', refresh),
+        dispItem('EXP/m', ws, 'showExpm'),
+        dispItem('CP/m', ws, 'showCpm'),
+        dispItem('Timestamps', settings.chat, 'showTimestamps')
+    };
+
+    return {
+        actions = {
+            { label = 'Settings...',   onClick = function() require('settings_ui').Open(); end },
+            { label = 'Clear Chat',    onClick = function() data.Clear(); end },
+            { label = 'Reset Metrics', onClick = function() data.ResetMetrics(); end }
+        },
+        columns = {
+            { header = 'Channels', items = channelItems },
+            { header = 'Display',  items = displayItems }
+        }
+    };
+end
+
+local function BuildFilterMenuSpec(settings)
+    local colors = settings.chat and settings.chat.customColors or {};
+    local actions = {
+        {
+            label = 'All (Clear Filter)',
+            selected = (activeFilter == nil),
+            onClick = function() SetActiveFilter(nil); end
+        },
+        { type = 'separator' }
+    };
+
+    for _, ch in ipairs(M.CHANNELS) do
+        local isSel = (activeFilter ~= nil and activeFilter.label == ch.label);
+        table.insert(actions, {
+            label = ch.label,
+            selected = isSel,
+            color = colors[ch.modes[1]],
+            onClick = function() SetActiveFilter(ch); end
+        });
+    end
+
+    return { actions = actions };
+end
+
+function M.DrawWindow(settings)
+    if not win then
+        M.Initialize(settings);
+    end
+
     local winSettings = settings.window;
-    
-    local popCount = 0;
-    local varCount = 0;
-    
-    -- Backgrounds
-    if winSettings.bgColor then
-        imgui.PushStyleColor(ImGuiCol_WindowBg or 2, winSettings.bgColor);
-        popCount = popCount + 1;
-    end
-    if winSettings.innerBgColor then
-        imgui.PushStyleColor(ImGuiCol_ChildBg or 3, winSettings.innerBgColor);
-        imgui.PushStyleColor(ImGuiCol_PopupBg or 4, winSettings.innerBgColor);
-        popCount = popCount + 2;
-    end
-    
-    if winSettings.titleBarColor then
-        local tCol = winSettings.titleBarColor;
-        local hoverCol = { math.min(1.0, tCol[1] * 1.2), math.min(1.0, tCol[2] * 1.2), math.min(1.0, tCol[3] * 1.2), tCol[4] };
-        local sepCol = { 0.4, 0.4, 0.4, 0.4 };
+    local messages = data.GetMessages();
 
-        -- Traditional Named Pushes
-        if ImGuiCol_TitleBg then imgui.PushStyleColor(ImGuiCol_TitleBg, tCol); popCount = popCount + 1; end
-        if ImGuiCol_TitleBgActive then imgui.PushStyleColor(ImGuiCol_TitleBgActive, tCol); popCount = popCount + 1; end
-        if ImGuiCol_TitleBgCollapsed then imgui.PushStyleColor(ImGuiCol_TitleBgCollapsed, tCol); popCount = popCount + 1; end
-        if ImGuiCol_Header then imgui.PushStyleColor(ImGuiCol_Header, tCol); popCount = popCount + 1; end
-        if ImGuiCol_HeaderActive then imgui.PushStyleColor(ImGuiCol_HeaderActive, tCol); popCount = popCount + 1; end
-        if ImGuiCol_HeaderHovered then imgui.PushStyleColor(ImGuiCol_HeaderHovered, hoverCol); popCount = popCount + 1; end
-        if ImGuiCol_Tab then imgui.PushStyleColor(ImGuiCol_Tab, tCol); popCount = popCount + 1; end
-        if ImGuiCol_TabActive then imgui.PushStyleColor(ImGuiCol_TabActive, tCol); popCount = popCount + 1; end
-        if ImGuiCol_TabUnfocused then imgui.PushStyleColor(ImGuiCol_TabUnfocused, tCol); popCount = popCount + 1; end
-        if ImGuiCol_TabUnfocusedActive then imgui.PushStyleColor(ImGuiCol_TabUnfocusedActive, tCol); popCount = popCount + 1; end
-        if ImGuiCol_Button then imgui.PushStyleColor(ImGuiCol_Button, tCol); popCount = popCount + 1; end
-        if ImGuiCol_ButtonHovered then imgui.PushStyleColor(ImGuiCol_ButtonHovered, hoverCol); popCount = popCount + 1; end
-        if ImGuiCol_ButtonActive then imgui.PushStyleColor(ImGuiCol_ButtonActive, tCol); popCount = popCount + 1; end
-        if ImGuiCol_FrameBgActive then imgui.PushStyleColor(ImGuiCol_FrameBgActive, tCol); popCount = popCount + 1; end
-        if ImGuiCol_Separator then imgui.PushStyleColor(ImGuiCol_Separator, sepCol); popCount = popCount + 1; end
+    if win:BeginFrame(settings) then
+        local style = win:GetStyle();
+        local lineH = win:GetLineHeight();
+        local padX  = 8;
+        local curY  = winSettings.y + win:GetTitleHeight() + 4;
+        local rightEdge = winSettings.x + winSettings.width - 8;
 
-        -- Manual Indices for absolute coverage
-        imgui.PushStyleColor(36, tCol); -- TabUnfocused
-        imgui.PushStyleColor(16, hoverCol); -- ScrollbarHover (using Accent logic later)
-        popCount = popCount + 2;
-
-        if ImGuiStyleVar_TabBarBorderSize then imgui.PushStyleVar(ImGuiStyleVar_TabBarBorderSize, 0.0); varCount = varCount + 1; end
-    end
-
-    -- Accent Color
-    if winSettings.accentColor then
-        local aCol = winSettings.accentColor;
-        local aHover = { math.min(1.0, aCol[1] * 1.2), math.min(1.0, aCol[2] * 1.2), math.min(1.0, aCol[3] * 1.2), aCol[4] };
-        if ImGuiCol_SliderGrab then imgui.PushStyleColor(ImGuiCol_SliderGrab, aCol); popCount = popCount + 1; end
-        if ImGuiCol_SliderGrabActive then imgui.PushStyleColor(ImGuiCol_SliderGrabActive, aHover); popCount = popCount + 1; end
-        if ImGuiCol_ScrollbarGrab then imgui.PushStyleColor(ImGuiCol_ScrollbarGrab, aCol); popCount = popCount + 1; end
-        if ImGuiCol_ScrollbarGrabHovered then imgui.PushStyleColor(ImGuiCol_ScrollbarGrabHovered, aHover); popCount = popCount + 1; end
-        if ImGuiCol_ScrollbarGrabActive then imgui.PushStyleColor(ImGuiCol_ScrollbarGrabActive, aCol); popCount = popCount + 1; end
-        if ImGuiCol_CheckMark then imgui.PushStyleColor(ImGuiCol_CheckMark, aCol); popCount = popCount + 1; end
-        
-        -- Manual Scrollbar Indices (14=Bg, 15=Grab, 16=GrabHovered, 17=GrabActive)
-        imgui.PushStyleColor(14, {0,0,0,0}); -- Transparent BG
-        imgui.PushStyleColor(15, aCol);
-        imgui.PushStyleColor(16, aHover);
-        imgui.PushStyleColor(17, aCol);
-        popCount = popCount + 4;
-    end
-    
-    -- System Colors
-    if winSettings.systemTextColor then
-        imgui.PushStyleColor(0, winSettings.systemTextColor);
-        popCount = popCount + 1;
-    end
-    if winSettings.titleBarColor then
-        imgui.PushStyleColor(5, { 0.1, 0.1, 0.1, 0.5 }); -- Border (Grey)
-        imgui.PushStyleColor(30, winSettings.titleBarColor); -- Resize Grip
-        imgui.PushStyleColor(31, winSettings.accentColor or {1, 1, 1, 1}); -- Resize Hover
-        popCount = popCount + 3;
-    end
-
-    -- Flags
-    local sFlags = 0;
-    if ImGuiWindowFlags_NoSavedSettings then sFlags = bit.bor(sFlags, ImGuiWindowFlags_NoSavedSettings); end
-    if ImGuiWindowFlags_NoFocusOnAppearing then sFlags = bit.bor(sFlags, ImGuiWindowFlags_NoFocusOnAppearing); end
-    if ImGuiWindowFlags_NoNav then sFlags = bit.bor(sFlags, ImGuiWindowFlags_NoNav); end
-    if ImGuiWindowFlags_NoCollapse then sFlags = bit.bor(sFlags, ImGuiWindowFlags_NoCollapse); end
-
-    -- Draw Main Window
-    imgui.SetNextWindowPos({winSettings.x, winSettings.y}, ImGuiCond_FirstUseEver);
-    imgui.SetNextWindowSize({winSettings.width, winSettings.height}, ImGuiCond_FirstUseEver);
-    
-    if imgui.Begin("ChatLog", true, sFlags) then
-        if imgui.SetWindowFontScale then imgui.SetWindowFontScale(winSettings.fontScale); end
-        
-        -- Sync Position/Size (after frame 1 to avoid startup layout race)
-        local pos = {imgui.GetWindowPos()};
-        local size = {imgui.GetWindowSize()};
-        if M.readyForPosSync and (math.abs(pos[1] - winSettings.x) > 1 or math.abs(pos[2] - winSettings.y) > 1 or math.abs(size[1] - winSettings.width) > 1 or math.abs(size[2] - winSettings.height) > 1) then
-            winSettings.x, winSettings.y = pos[1], pos[2];
-            winSettings.width, winSettings.height = size[1], size[2];
-            settings.saveRequired = true;
-        end
-        M.readyForPosSync = true;
-        
-        -- Right-Click Menu
-        imgui.SetNextWindowSizeConstraints({ 400, -1 }, { 800, -1 });
-        if imgui.BeginPopupContextWindow("ChatLogSettings", 1) then
-            if imgui.MenuItem("Settings...") then require('settings_ui').Open(); end
-            imgui.Separator();
-
-            imgui.Columns(2, "SettingsCols", false);
-            
-            -- Column 1: Channels
-            imgui.Text("Channel Toggles");
-            imgui.Separator();
-            
-            local cfg = settings.chat.enabledModes;
-            local function ModeToggle(label, modes)
-                local st = { cfg[modes[1]] or false };
-                if imgui.Checkbox(label .. "##toggle", st) then
-                    for _, m in ipairs(modes) do cfg[m] = st[1]; end
-                    settings.saveRequired = true;
-                end
-            end
-            
-            ModeToggle("Say", {1, 9}); ModeToggle("Party", {5, 13}); ModeToggle("Linkshell", {6, 14});
-            ModeToggle("LS2", {213, 214}); ModeToggle("Unity", {211, 212}); ModeToggle("Tell", {4, 12});
-            ModeToggle("Shout", {10}); ModeToggle("Yell", {3, 11}); ModeToggle("Emotes", {15, 7});
-            ModeToggle("System", {123}); ModeToggle("Secondary System", {121});
-
-            imgui.NextColumn();
-
-            -- Column 2: Display
-            imgui.Text("Display Toggles");
-            imgui.Separator();
-
-            local function DisplayToggle(label, key, parent)
-                local target = parent or winSettings;
-                local st = { target[key] };
-                if imgui.Checkbox(label .. "##toggle", st) then
-                    target[key] = st[1];
-                    settings.saveRequired = true;
-                end
-            end
-
-            DisplayToggle("Position", "showPosition");
-            DisplayToggle("Inventory", "showInventory");
-            DisplayToggle("EXP", "showEXP");
-            DisplayToggle("Job Points", "showJP");
-            DisplayToggle("Merit Points", "showMerits");
-            DisplayToggle("EXP/m", "showExpm");
-            DisplayToggle("CP/m", "showCpm");
-            DisplayToggle("Timestamps", "showTimestamps", settings.chat);
-
-            imgui.Columns(1);
-            imgui.EndPopup();
-        end
-
-        -- Status Bar Rows
+        -- Conditional Status Bar Rows (only drawn & spaced when enabled)
+        local st = data.status;
         local row1 = {};
         local row2 = {};
 
-        -- Position (Row 1)
-        if winSettings.showPosition then
-            local ent = AshitaCore:GetMemoryManager():GetEntity();
-            local part = AshitaCore:GetMemoryManager():GetParty();
-            if ent and part then
-                local idx = part:GetMemberTargetIndex(0);
-                if idx ~= 0 then
-                    table.insert(row1, { color = winSettings.systemTextColor, text = string.format("Pos: %.2f %.2f %.2f", ent:GetLocalPositionX(idx), ent:GetLocalPositionY(idx), ent:GetLocalPositionZ(idx)) });
-                end
-            end
+        if winSettings.showPosition and st.hasPos then
+            table.insert(row1, { color = winSettings.systemTextColor, text = st.posText });
         end
-
-        -- Inventory (Row 1)
         if winSettings.showInventory then
-            local inv = AshitaCore:GetMemoryManager():GetInventory();
-            if inv then
-                local c, m = inv:GetContainerCount(0), inv:GetContainerCountMax(0);
-                local perc = (m > 0) and (c/m*100) or 0;
-                local ic = winSettings.systemTextColor;
-                if winSettings.showInvThresholds then
-                    ic = {0.1, 1, 0.1, 1}; -- Green
-                    if perc >= (winSettings.invRedThreshold or 85) then ic = {1, 0.1, 0.1, 1};
-                    elseif perc >= (winSettings.invYellowThreshold or 65) then ic = {1, 1, 0.1, 1}; end
-                end
-                table.insert(row1, { labelColor = winSettings.systemTextColor, label = "Inv: ", color = ic, text = string.format("%d/%d", c, m) });
-            end
+            local ic = GetInventoryColor(winSettings, st.invCount, st.invMax);
+            table.insert(row1, { labelColor = winSettings.systemTextColor, label = 'Inv: ', color = ic, text = string.format('%d/%d', st.invCount, st.invMax) });
         end
 
-        -- Row 2 Items
         if winSettings.showEXP then
-            local player = AshitaCore:GetMemoryManager():GetPlayer();
-            if player then
-                local expCur = player:GetExpCurrent();
-                local expTotal = player:GetExpNeeded();
-                table.insert(row2, { color = winSettings.systemTextColor, text = string.format("EXP: %d/%d", expCur, expTotal) });
-            end
+            table.insert(row2, { color = winSettings.systemTextColor, text = string.format('EXP: %d/%d', st.expCur, st.expTotal) });
         end
         if winSettings.showJP then
-            local player = AshitaCore:GetMemoryManager():GetPlayer();
-            if player then
-                table.insert(row2, { color = winSettings.systemTextColor, text = string.format("JP: %d", player:GetJobPoints(player:GetMainJob())) });
-            end
+            table.insert(row2, { color = winSettings.systemTextColor, text = string.format('JP: %d', st.jp) });
         end
         if winSettings.showMerits then
-            local player = AshitaCore:GetMemoryManager():GetPlayer();
-            if player then
-                table.insert(row2, { color = winSettings.systemTextColor, text = string.format("Merits: %d", player:GetMeritPoints()) });
-            end
+            table.insert(row2, { color = winSettings.systemTextColor, text = string.format('Merits: %d', st.merits) });
         end
 
-        -- Row 3 Items (EXP/m, CP/m)
         local row3 = {};
-        if winSettings.showExpm or winSettings.showCpm then
+        local hasRow3 = (winSettings.showExpm or winSettings.showCpm);
+        if hasRow3 then
             local now = os.time();
             if winSettings.showExpm then
                 local dur = (data.metrics.exp.start > 0) and (now - data.metrics.exp.start) / 60 or 0;
                 local rate = (dur > 0) and math.floor(data.metrics.exp.total / dur) or 0;
-                table.insert(row3, { color = winSettings.systemTextColor, text = string.format("EXP/m: %d", rate) });
+                table.insert(row3, { color = winSettings.systemTextColor, text = string.format('EXP/m: %d', rate) });
             end
             if winSettings.showCpm then
                 local dur = (data.metrics.cp.start > 0) and (now - data.metrics.cp.start) / 60 or 0;
                 local rate = (dur > 0) and math.floor(data.metrics.cp.total / dur) or 0;
-                table.insert(row3, { color = winSettings.systemTextColor, text = string.format("CP/m: %d", rate) });
+                table.insert(row3, { color = winSettings.systemTextColor, text = string.format('CP/m: %d', rate) });
             end
         end
 
-        -- Render Rows
-        local function renderRow(items)
-            if #items == 0 then return false; end
-            for i, item in ipairs(items) do
-                if i > 1 then
-                    imgui.SameLine();
-                    imgui.Text(" | ");
-                    imgui.SameLine();
+        -- Determine where the optional Chat Filter dropdown button attaches:
+        -- Top-right of the first visible status row, or its own compact top row if none are enabled.
+        local showFilter = (winSettings.showFilter == true);
+        local filterRow = 0; -- 1 = row1, 2 = row2, 3 = row3, 4 = standalone top row
+        if showFilter then
+            if #row1 > 0 then filterRow = 1;
+            elseif #row2 > 0 then filterRow = 2;
+            elseif hasRow3 then filterRow = 3;
+            else filterRow = 4; end
+        end
+
+        local filterLabel = activeFilter and ('Filter: ' .. activeFilter.label .. ' v') or 'Filter: All v';
+        local maxFilterW = math.max(70, math.floor((winSettings.width - 16) * 0.48));
+        if filterRow == 4 then maxFilterW = winSettings.width - 16; end
+        local filterText = logui.TruncateText(filterLabel, maxFilterW - 12, style.family, style.size, style.bold, style.italic);
+        local filterBtnW = math.min(maxFilterW, logui.MeasureText(filterText, style.family, style.size, style.bold, style.italic) + 12);
+        local filterBtnH = math.max(18, lineH);
+        local filterBtnX = rightEdge - filterBtnW;
+
+        local function DrawFilterButton(btnY)
+            local bgOverride = activeFilter and winSettings.accentColor or nil;
+            win:AddButton(filterBtnX, btnY, filterBtnW, filterBtnH, filterText, function()
+                if filterMenu:IsOpen() then
+                    filterMenu:Close();
+                else
+                    if win.contextMenu:IsOpen() then win.contextMenu:Close(); end
+                    filterMenu:Open(filterBtnX, btnY + filterBtnH + 2);
                 end
-                if item.label then
-                    imgui.TextColored(item.labelColor, item.label or "");
-                    imgui.SameLine(0, 0);
+            end, bgOverride);
+        end
+
+        -- Row 1
+        if #row1 > 0 then
+            local rowMaxX = (filterRow == 1) and (filterBtnX - 6) or rightEdge;
+            DrawStatusRow(row1, winSettings.x + padX, curY, rowMaxX, winSettings.systemTextColor, style);
+            if filterRow == 1 then DrawFilterButton(curY); end
+            curY = curY + math.max(lineH, (filterRow == 1) and filterBtnH or 0) + 2;
+            win:AddSeparator(curY);
+            curY = curY + 4;
+        end
+
+        -- Row 2
+        if #row2 > 0 then
+            local rowMaxX = (filterRow == 2) and (filterBtnX - 6) or rightEdge;
+            DrawStatusRow(row2, winSettings.x + padX, curY, rowMaxX, winSettings.systemTextColor, style);
+            if filterRow == 2 then DrawFilterButton(curY); end
+            curY = curY + math.max(lineH, (filterRow == 2) and filterBtnH or 0) + 2;
+            win:AddSeparator(curY);
+            curY = curY + 4;
+        end
+
+        -- Row 3
+        if hasRow3 then
+            local btnSize = math.max(18, lineH);
+            local rowMaxX = (filterRow == 3) and (filterBtnX - 6) or rightEdge;
+            win:AddButton(winSettings.x + padX, curY, btnSize, btnSize, 'C', function()
+                data.ResetMetrics();
+            end);
+            DrawStatusRow(row3, winSettings.x + padX + btnSize + 6, curY + math.floor((btnSize - lineH) / 2), rowMaxX, winSettings.systemTextColor, style);
+            if filterRow == 3 then DrawFilterButton(curY); end
+            curY = curY + math.max(btnSize, (filterRow == 3) and filterBtnH or 0) + 2;
+            win:AddSeparator(curY);
+            curY = curY + 4;
+        end
+
+        -- Standalone filter row if no status bar rows are enabled
+        if filterRow == 4 then
+            DrawFilterButton(curY);
+            curY = curY + filterBtnH + 2;
+            win:AddSeparator(curY);
+            curY = curY + 4;
+        end
+
+        -- Scrollable Chat Messages Inner Region
+        local innerX = winSettings.x + 6;
+        local innerW = math.max(20, winSettings.width - 12);
+        local innerH = math.max(20, (winSettings.y + winSettings.height - 6) - curY);
+        win:SetInnerRect(innerX, curY, innerW, innerH, true);
+
+        -- Rebuild wrapped chat lines only when messages, filter, font, or wrap width change
+        local wrapWidth = math.max(40, innerW - 24);
+        local fontKey = string.format('%s|%d|%d|%d', style.family, style.size, style.bold and 1 or 0, style.italic and 1 or 0);
+        local filterKey = activeFilter and activeFilter.label or '';
+        if wrappedCache.version ~= data.version or wrappedCache.fontKey ~= fontKey
+            or wrappedCache.filterLabel ~= filterKey or math.abs(wrappedCache.wrapWidth - wrapWidth) >= 4 then
+            local lines = {};
+            for _, msg in ipairs(messages) do
+                if not activeFilterModeSet or activeFilterModeSet[msg.mode] then
+                    local col = msg.color or { 1.0, 1.0, 1.0, 1.0 };
+                    local wrapped = logui.WrapText(msg.text or '', wrapWidth, style.family, style.size, style.bold, style.italic);
+                    for _, lineStr in ipairs(wrapped) do
+                        table.insert(lines, { text = lineStr, mode = msg.mode, fallbackColor = col, color = col });
+                    end
                 end
-                imgui.TextColored(item.color, (item.text or ""):gsub("%%", "%%%%"));
             end
-            return true;
+            wrappedCache.version = data.version;
+            wrappedCache.fontKey = fontKey;
+            wrappedCache.wrapWidth = wrapWidth;
+            wrappedCache.filterLabel = filterKey;
+            wrappedCache.lines = lines;
         end
 
-        if renderRow(row1) then imgui.Separator(); end
-        if renderRow(row2) then imgui.Separator(); end
-        if (winSettings.showExpm or winSettings.showCpm) then
-            imgui.PushID("MetricsClear");
-            if imgui.Button("C") then data.ResetMetrics(); end
-            imgui.PopID();
-            imgui.SameLine();
-            if renderRow(row3) then imgui.Separator(); end
+        -- Keep line colors synced with live channel color edits in Settings
+        local customColors = settings.chat and settings.chat.customColors;
+        if customColors then
+            for _, entry in ipairs(wrappedCache.lines) do
+                entry.color = customColors[entry.mode] or entry.fallbackColor;
+            end
         end
 
-        -- Messages region
-        imgui.BeginChild("ChatMessagesRegion");
-        for _, msg in ipairs(messages) do
-            imgui.PushStyleColor(ImGuiCol_Text, msg.color or {1, 1, 1, 1});
-            imgui.TextWrapped(msg.text:gsub("%%", "%%%%"));
-            imgui.PopStyleColor(1);
+        if data.cleared then
+            win:ResetScroll();
+            data.cleared = false;
         end
-        if data.newMessage then imgui.SetScrollHereY(1.0); data.newMessage = false; end
-        imgui.EndChild();
+        if data.newMessage then
+            win:NotifyNewContent();
+            data.newMessage = false;
+        end
 
-        imgui.End();
-    end -- Added missing end for imgui.Begin
-    
-    -- Restore style (ALWAYS call this to avoid leaks)
-    if popCount > 0 then imgui.PopStyleColor(popCount); end
-    if varCount > 0 then imgui.PopStyleVar(varCount); end
-    
-    -- Draw Settings GUI
-    require('settings_ui').Draw(settings);
-
-    -- Save settings dynamically if changed
-    if settings.saveRequired then
-        settings.saveRequired = false;
-        require('config').SaveSettings();
+        win:RenderBodyLines(wrappedCache.lines, 8);
+        win:EndFrame();
     end
-end
 
-function M.Cleanup()
-    M.readyForPosSync = false;
+    -- Native On-Top Chat Filter Dropdown
+    if filterMenu and filterMenu:IsOpen() then
+        filterMenu:Draw(winSettings, BuildFilterMenuSpec(settings));
+    end
+
+    -- Native On-Top Right-Click Context Menu
+    if win.contextMenu:IsOpen() then
+        win:DrawContextMenu(settings, BuildContextMenuSpec(settings));
+    end
+
+    -- Native On-Top Settings Window
+    require('settings_ui').Draw(settings);
 end
 
 return M;
